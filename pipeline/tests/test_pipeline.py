@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from evidence_ingest.classify import detect_document
-from evidence_ingest.collect import _PublicRedirectHandler, collect_profile, write_public_snapshot
+from evidence_ingest.collect import _PublicRedirectHandler, _tls_contexts, collect_profile, write_public_snapshot
 from evidence_ingest.hashing import canonical_json_bytes, sha256_bytes
 from evidence_ingest.pipeline import process_file
 from evidence_ingest.projection import build_projection, write_outputs
@@ -228,6 +228,24 @@ class PipelineContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Host is not allow-listed"):
             handler.redirect_request(request, None, 302, "", {}, "https://other.invalid/page-b")
         self.assertEqual(redirects, [])
+
+    def test_kdata_intermediate_keeps_system_root_and_hostname_verification(self) -> None:
+        profile_path = Path(__file__).parents[1] / "profiles/kdata.public.json"
+        profile = json.loads(profile_path.read_bytes())
+        allowed_hosts = set(profile["allowed_hosts"])
+        contexts = _tls_contexts(profile_path, profile, allowed_hosts)
+        self.assertEqual(set(contexts), {"www.kdata.or.kr", "kdata.or.kr"})
+        context = contexts["www.kdata.or.kr"]
+        self.assertIs(context, contexts["kdata.or.kr"])
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        self.assertFalse(context.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN)
+        default_ca_count = ssl.create_default_context().cert_store_stats()["x509_ca"]
+        self.assertGreaterEqual(context.cert_store_stats()["x509_ca"], default_ca_count)
+
+        profile["tls_intermediate"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "fingerprint does not match"):
+            _tls_contexts(profile_path, profile, allowed_hosts)
 
 
 if __name__ == "__main__":
