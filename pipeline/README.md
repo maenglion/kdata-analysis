@@ -38,7 +38,11 @@ python -m evidence_ingest.cli inspect <파일> --institution kdata --source-id L
 python -m evidence_ingest.cli collect --profile pipeline/profiles/kdata.public.json --out work/collection
 ```
 
-10일 간격 판정은 달력의 매월 1·11·21일이 아니라 기준일로부터 경과일을 나눈 나머지로 계산한다. GitHub Actions는 매일 한 번 깨어나지만 2026-09-15부터 2028-09-15까지 정확히 10일 배수인 날에만 수집한다. 수동 실행은 주기와 무관하게 가능하다. 원문 없는 공개 해시 인덱스는 `snapshots/kdata/YYYY-MM-DD/collection-index.json`으로 Git 이력에 남고, 원문·전문은 90일 Artifact에만 임시 보관한다.
+10일 간격 판정은 기준일로부터 경과일을 나눈 나머지로 계산한다. GitHub Actions는 매일 한 번 깨어나지만 2026-09-15부터 2028-09-15까지 정확히 10일 배수인 날에만 수집한다. 수동 실행은 주기와 무관하다. 복구 실행에는 수동 입력 `recovery_of_run_id`로 이전 실패 실행을 연결할 수 있다.
+
+GitHub Actions는 성공·부분 실패·전체 실패의 공개 해시 인덱스를 `snapshots/kdata/YYYY-MM-DD/<run_id>/<attempt>/collection-index.json`에 보존한다. 같은 날짜의 다음 실행은 고유 경로에 기록된다. 최신 확인본을 찾을 때는 출처별 성공 이력을 사용한다. 실패 관측은 해당 출처의 변경·삭제를 입증하지 않는다. 기존 날짜 단위 v1 인덱스와 로컬 CLI의 기본 출력 경로는 유지한다.
+
+복원한 인덱스의 `recovered_from`에는 당시 Actions Artifact ID와 ZIP의 SHA-256을 남긴다. 원문·전문과 TLS 진단 원문은 90일 Artifact에 보관한다. 실패 기록을 커밋하고 Artifact를 업로드한 뒤 Actions 결과에 부분·전체 실패를 표시한다.
 
 ## DB 적재 계약
 
