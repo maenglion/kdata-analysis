@@ -44,6 +44,8 @@ GitHub Actions는 성공·부분 실패·전체 실패의 공개 해시 인덱�
 
 복원한 인덱스의 `recovered_from`에는 당시 Actions Artifact ID와 ZIP의 SHA-256을 남긴다. 원문·전문과 TLS 진단 원문은 90일 Artifact에 보관한다. 실패 기록을 커밋하고 Artifact를 업로드한 뒤 Actions 결과에 부분·전체 실패를 표시한다.
 
+K-DATA 서버가 인증서 체인에 빠뜨린 TuringSign RSA Secure CA 2 중간 인증서를 K-DATA 두 호스트에 한해 보완한다. 프로필의 SHA-256으로 인증서 지문을 확인한 뒤 시스템 루트 CA와 호스트명 검증을 적용한다. [중간 인증서 공개 기록](https://radar.cloudflare.com/certificate-transparency/ca/A6F9C967EB8AA9283A1CA649B87B764720E9F5C3AFA81C150676F4CA36E98CF6)
+
 ## DB 적재 계약
 
 현재 파서는 파일 산출물까지만 만든다. Supabase 반영은 별도의 승인된 적재 작업에서 다음 순서를 지킨다.
