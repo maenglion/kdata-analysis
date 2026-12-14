@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import socket
@@ -68,12 +69,50 @@ class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
+class _HostHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, contexts: dict[str, ssl.SSLContext]) -> None:
+        super().__init__()
+        self.contexts = contexts
+
+    def https_open(self, request):
+        host = urllib.parse.urlsplit(request.full_url).hostname
+        context = self.contexts.get(host)
+        if context is None:
+            return super().https_open(request)
+        return self.do_open(http.client.HTTPSConnection, request, context=context)
+
+
+def _tls_contexts(profile_path: Path, profile: dict, allowed_hosts: set[str]) -> dict[str, ssl.SSLContext]:
+    intermediate = profile.get("tls_intermediate")
+    if intermediate is None:
+        return {}
+    hosts = {host.lower() for host in intermediate["hosts"]}
+    if not hosts or not hosts.issubset(allowed_hosts):
+        raise ValueError("TLS intermediates must be limited to allow-listed hosts")
+    certificate = profile_path.with_name(intermediate["file"]).read_text(encoding="ascii")
+    if sha256_bytes(ssl.PEM_cert_to_DER_cert(certificate)) != intermediate["sha256"]:
+        raise ValueError("TLS intermediate certificate fingerprint does not match the profile")
+    context = ssl.create_default_context()
+    # Require the chain to reach an existing trusted root even with the intermediate in the store.
+    context.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
+    context.load_verify_locations(cadata=certificate)
+    return dict.fromkeys(hosts, context)
+
+
 def _download(
-    url: str, allowed_hosts: set[str], user_agent: str, timeout: int, redirect_urls: list[str]
+    url: str,
+    allowed_hosts: set[str],
+    user_agent: str,
+    timeout: int,
+    redirect_urls: list[str],
+    tls_contexts: dict[str, ssl.SSLContext],
 ) -> tuple[bytes, str, str]:
     _validate_url(url, allowed_hosts)
     request = urllib.request.Request(url, headers={"User-Agent": user_agent, "Accept": "*/*"})
-    opener = urllib.request.build_opener(_PublicRedirectHandler(allowed_hosts, redirect_urls))
+    opener = urllib.request.build_opener(
+        _PublicRedirectHandler(allowed_hosts, redirect_urls),
+        _HostHTTPSHandler(tls_contexts),
+    )
     with opener.open(request, timeout=timeout) as response:
         final_url = response.geturl()
         _validate_url(final_url, allowed_hosts)
@@ -105,6 +144,7 @@ def collect_profile(profile_path: Path, output_root: Path, *, timeout: int = 45)
     profile = json.loads(profile_path.read_text(encoding="utf-8"))
     institution_id = profile["institution_id"]
     allowed_hosts = {host.lower() for host in profile["allowed_hosts"]}
+    tls_contexts = _tls_contexts(profile_path, profile, allowed_hosts)
     user_agent = profile.get("user_agent", "EvidenceLedgerCollector/1.0 (+public-record-integrity)")
     projections: list[dict] = []
     failures: list[dict] = []
@@ -122,7 +162,7 @@ def collect_profile(profile_path: Path, output_root: Path, *, timeout: int = 45)
         stage = "download"
         try:
             data, final_url, content_type = _download(
-                target["url"], allowed_hosts, user_agent, timeout, redirect_urls
+                target["url"], allowed_hosts, user_agent, timeout, redirect_urls, tls_contexts
             )
             stage = "process"
             suffix = _extension(content_type, final_url)
