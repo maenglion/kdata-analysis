@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/evidence-ingest/public-collection-snapshot.v2.schema.json",
+  "title": "Public collection snapshot v2",
+  "type": "object",
+  "required": [
+    "snapshot_contract", "snapshot_date", "institution_id", "run_id", "run_attempt",
+    "status", "documents", "failures", "snapshot_sha256"
+  ],
+  "properties": {
+    "snapshot_contract": {"const": "public-collection-snapshot/2.0.0"},
+    "snapshot_date": {"type": "string", "format": "date"},
+    "institution_id": {"type": "string", "minLength": 1},
+    "run_id": {"type": "integer", "minimum": 1},
+    "run_attempt": {"type": "integer", "minimum": 1},
+    "recovery_of_run_id": {"type": "integer", "minimum": 1},
+    "recovered_from": {
+      "type": "object",
+      "required": ["artifact_id", "zip_sha256"],
+      "properties": {
+        "artifact_id": {"type": "integer", "minimum": 1},
+        "zip_sha256": {"$ref": "#/$defs/sha256"}
+      },
+      "additionalProperties": false
+    },
+    "status": {"enum": ["success", "partial_failure", "failed"]},
+    "documents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["requested_url", "final_url", "projection"],
+        "properties": {
+          "requested_url": {"type": "string", "format": "uri"},
+          "final_url": {"type": "string", "format": "uri"},
+          "started_at_utc": {"$ref": "#/$defs/utc"},
+          "completed_at_utc": {"$ref": "#/$defs/utc"},
+          "projection": {"type": "object"}
+        },
+        "additionalProperties": false
+      }
+    },
+    "failures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["source_id", "error_type"],
+        "properties": {
+          "source_id": {"type": "string"},
+          "requested_url": {"type": "string", "format": "uri"},
+          "started_at_utc": {"$ref": "#/$defs/utc"},
+          "completed_at_utc": {"$ref": "#/$defs/utc"},
+          "stage": {"enum": ["download", "process"]},
+          "error_type": {"type": "string"},
+          "error_code": {"type": "string"}
+        },
+        "additionalProperties": false
+      }
+    },
+    "snapshot_sha256": {"$ref": "#/$defs/sha256"}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "utc": {"type": "string", "format": "date-time"}
+  },
+  "additionalProperties": false
+}
