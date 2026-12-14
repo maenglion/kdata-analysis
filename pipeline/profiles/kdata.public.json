@@ -3,6 +3,11 @@
   "institution_id": "kdata",
   "display_name": "한국데이터산업진흥원",
   "allowed_hosts": ["kdata.or.kr", "www.kdata.or.kr", "web.archive.org"],
+  "tls_intermediate": {
+    "hosts": ["kdata.or.kr", "www.kdata.or.kr"],
+    "file": "turingsign-rsa-secure-ca-2.pem",
+    "sha256": "a6f9c967eb8aa9283a1ca649b87b764720e9f5c3afa81c150676f4ca36e98cf6"
+  },
   "user_agent": "KDATAEvidenceLedger/1.0 (+public-record-integrity; contact=repository-owner)",
   "targets": [
     {

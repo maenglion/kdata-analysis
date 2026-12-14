@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import json
+import ssl
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 import zipfile
 from datetime import date, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from evidence_ingest.classify import detect_document
-from evidence_ingest.collect import write_public_snapshot
+from evidence_ingest.collect import _PublicRedirectHandler, _tls_contexts, collect_profile, write_public_snapshot
 from evidence_ingest.hashing import canonical_json_bytes, sha256_bytes
 from evidence_ingest.pipeline import process_file
 from evidence_ingest.projection import build_projection, write_outputs
@@ -144,6 +148,104 @@ class PipelineContractTests(unittest.TestCase):
             self.assertNotIn("message", decoded["failures"][0])
             unsigned = {key: value for key, value in decoded.items() if key != "snapshot_sha256"}
             self.assertEqual(decoded["snapshot_sha256"], sha256_bytes(canonical_json_bytes(unsigned)))
+
+    def test_attempt_snapshots_keep_success_partial_failure_and_failure(self) -> None:
+        sources = ["page-a", "page-b"]
+        host = "example.invalid"
+        certificate_error = urllib.error.URLError(ssl.SSLCertVerificationError("missing issuer"))
+        download_a = (b"<html><body>First</body></html>", f"https://{host}/page-a", "text/html")
+        download_b = (b"<html><body>Second</body></html>", f"https://{host}/page-b", "text/html")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            profile = root / "profile.json"
+            profile.write_text(
+                json.dumps(
+                    {
+                        "institution_id": "kdata",
+                        "allowed_hosts": [host],
+                        "targets": [
+                            {"source_id": source_id, "url": f"https://{host}/{source_id}"}
+                            for source_id in sources
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            results = [
+                ("partial_failure", [download_a, certificate_error], 1, 1),
+                ("failed", [certificate_error, certificate_error], 0, 2),
+                ("success", [download_a, download_b], 2, 0),
+            ]
+            for attempt, (status, responses, success_count, failure_count) in enumerate(results, 1):
+                with self.subTest(status=status), patch(
+                    "evidence_ingest.collect._download", side_effect=responses
+                ):
+                    index = collect_profile(profile, root / f"attempt-{attempt}")
+                    snapshot = write_public_snapshot(
+                        index, root / "snapshots", "2026-12-14", run_id=42, run_attempt=attempt
+                    )
+                    self.assertEqual(snapshot.parent.parts[-2:], ("42", str(attempt)))
+                    record = json.loads(snapshot.read_bytes())
+                    self.assertEqual(record["status"], status)
+                    self.assertEqual(len(record["documents"]), success_count)
+                    self.assertEqual(len(record["failures"]), failure_count)
+                    for failure in record["failures"]:
+                        self.assertEqual(failure["error_code"], "TLS_CERT_VERIFY_FAILED")
+                        self.assertEqual(failure["stage"], "download")
+                        self.assertTrue(failure["started_at_utc"].endswith("+00:00"))
+                        self.assertTrue(failure["requested_url"].startswith(f"https://{host}/"))
+                        self.assertNotIn("message", failure)
+                        self.assertNotIn("redirect_urls", failure)
+
+            earlier_snapshot = root / "snapshots/kdata/2026-12-14/42/1/collection-index.json"
+            self.assertEqual(json.loads(earlier_snapshot.read_bytes())["status"], "partial_failure")
+            with self.assertRaises(FileExistsError):
+                write_public_snapshot(index, root / "snapshots", "2026-12-14", run_id=42)
+
+    def test_backfill_links_to_artifact_without_inventing_observation_times(self) -> None:
+        index = {
+            "institution_id": "kdata",
+            "documents": [],
+            "failures": [{"source_id": "page-a", "error_type": "URLError", "message": "private details"}],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            kwargs = {"run_id": 43, "recovered_from": (721, "a" * 64)}
+            path = write_public_snapshot(index, root, "2026-10-25", **kwargs)
+            recorded = path.read_bytes()
+            self.assertEqual(path, write_public_snapshot(index, root, "2026-10-25", **kwargs))
+            self.assertEqual(recorded, path.read_bytes())
+            snapshot = json.loads(recorded)
+            self.assertEqual(snapshot["recovered_from"], {"artifact_id": 721, "zip_sha256": "a" * 64})
+            self.assertNotIn("started_at_utc", snapshot["failures"][0])
+            self.assertNotIn("message", snapshot["failures"][0])
+
+    def test_redirect_is_validated_before_it_is_followed(self) -> None:
+        redirects: list[str] = []
+        handler = _PublicRedirectHandler({"example.invalid"}, redirects)
+        request = urllib.request.Request("https://example.invalid/page-a")
+        with self.assertRaisesRegex(ValueError, "Host is not allow-listed"):
+            handler.redirect_request(request, None, 302, "", {}, "https://other.invalid/page-b")
+        self.assertEqual(redirects, [])
+
+    def test_kdata_intermediate_keeps_system_root_and_hostname_verification(self) -> None:
+        profile_path = Path(__file__).parents[1] / "profiles/kdata.public.json"
+        profile = json.loads(profile_path.read_bytes())
+        allowed_hosts = set(profile["allowed_hosts"])
+        contexts = _tls_contexts(profile_path, profile, allowed_hosts)
+        self.assertEqual(set(contexts), {"www.kdata.or.kr", "kdata.or.kr"})
+        context = contexts["www.kdata.or.kr"]
+        self.assertIs(context, contexts["kdata.or.kr"])
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        self.assertFalse(context.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN)
+        default_ca_count = ssl.create_default_context().cert_store_stats()["x509_ca"]
+        self.assertGreaterEqual(context.cert_store_stats()["x509_ca"], default_ca_count)
+
+        profile["tls_intermediate"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "fingerprint does not match"):
+            _tls_contexts(profile_path, profile, allowed_hosts)
 
 
 if __name__ == "__main__":

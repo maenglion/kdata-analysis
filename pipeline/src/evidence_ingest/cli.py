@@ -30,6 +30,9 @@ def _parser() -> argparse.ArgumentParser:
     collect.add_argument("--public-archive", type=Path)
     collect.add_argument("--snapshot-date", type=date.fromisoformat)
     collect.add_argument("--timezone", default="Asia/Seoul")
+    collect.add_argument("--run-id", type=int)
+    collect.add_argument("--run-attempt", type=int, default=1)
+    collect.add_argument("--recovery-of-run-id", type=int)
 
     due = subparsers.add_parser("due", help="Return whether a date is on an exact N-day cadence")
     due.add_argument("--epoch", type=date.fromisoformat, required=True)
@@ -58,7 +61,14 @@ def main() -> int:
         if args.public_archive:
             snapshot_day = args.snapshot_date or datetime.now(ZoneInfo(args.timezone)).date()
             response["public_snapshot"] = str(
-                write_public_snapshot(index, args.public_archive, snapshot_day.isoformat())
+                write_public_snapshot(
+                    index,
+                    args.public_archive,
+                    snapshot_day.isoformat(),
+                    run_id=args.run_id,
+                    run_attempt=args.run_attempt,
+                    recovery_of_run_id=args.recovery_of_run_id,
+                )
             )
         print(json.dumps(response, ensure_ascii=False, sort_keys=True))
         return 1 if index["failures"] else 0

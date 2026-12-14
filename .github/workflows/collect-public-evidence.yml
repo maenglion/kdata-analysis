@@ -5,6 +5,10 @@ on:
     - cron: "17 3 * * *"
       timezone: "Asia/Seoul"
   workflow_dispatch:
+    inputs:
+      recovery_of_run_id:
+        description: "Optional ID of the failed collection being retried"
+        type: string
 
 permissions:
   contents: write
@@ -15,6 +19,7 @@ concurrency:
 
 jobs:
   collect:
+    if: github.ref_type == 'branch'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -41,29 +46,121 @@ jobs:
         run: echo "due=$(python -m evidence_ingest.cli due --epoch 2026-09-15 --until 2028-09-15 --interval-days 10 --timezone Asia/Seoul)" >> "$GITHUB_OUTPUT"
 
       - name: Collect K-DATA targets
+        id: collect
         if: github.event_name == 'workflow_dispatch' || steps.cadence.outputs.due == 'true'
+        continue-on-error: true
         env:
           PYTHONPATH: pipeline/src
-        run: python -m evidence_ingest.cli collect --profile pipeline/profiles/kdata.public.json --out work/collection --public-archive snapshots --timezone Asia/Seoul
+          RECOVERY_OF_RUN_ID: ${{ inputs.recovery_of_run_id }}
+        run: |
+          mkdir -p work
+          args=()
+          if [[ -n "$RECOVERY_OF_RUN_ID" ]]; then
+            args+=(--recovery-of-run-id "$RECOVERY_OF_RUN_ID")
+          fi
+          python -m evidence_ingest.cli collect \
+            --profile pipeline/profiles/kdata.public.json --out work/collection \
+            --public-archive snapshots --timezone Asia/Seoul \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            "${args[@]}" > work/collection-result.json
+
+      - name: Read collection result
+        id: snapshot
+        if: ${{ !cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure') }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import shutil
+          from pathlib import Path
+
+          result_path = Path("work/collection-result.json")
+          if not result_path.stat().st_size:
+              raise SystemExit("The collector exited without producing a collection index.")
+          result = json.loads(result_path.read_text(encoding="utf-8"))
+          snapshot_path = Path(result["public_snapshot"]).resolve()
+          relative_path = snapshot_path.relative_to(Path.cwd())
+          snapshot_path.relative_to(Path("snapshots/kdata").resolve())
+          snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+          shutil.copyfile(snapshot_path, "work/collection/public-snapshot.json")
+
+          failures = snapshot["failures"]
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print(f"path={relative_path}", file=output)
+              print(f"status={snapshot['status']}", file=output)
+              print(f"success_count={len(snapshot['documents'])}", file=output)
+              print(f"failure_count={len(failures)}", file=output)
+              tls_failure = any(row.get("error_code") == "TLS_CERT_VERIFY_FAILED" for row in failures)
+              print(f"tls_failure={str(tls_failure).lower()}", file=output)
+          PY
 
       - name: Commit public hash snapshot
-        if: github.event_name == 'workflow_dispatch' || steps.cadence.outputs.due == 'true'
+        if: ${{ !cancelled() && steps.snapshot.outputs.path != '' }}
+        env:
+          SNAPSHOT_PATH: ${{ steps.snapshot.outputs.path }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add snapshots/kdata
+          git add -- "$SNAPSHOT_PATH"
           if git diff --cached --quiet; then
             echo "No public snapshot change to commit"
             exit 0
           fi
           git commit -m "Record K-DATA public evidence snapshot"
-          git push
+          git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
+
+      - name: Record TLS verification diagnostics
+        if: ${{ !cancelled() && steps.snapshot.outputs.tls_failure == 'true' }}
+        run: |
+          mkdir -p work/collection/tls
+          python - <<'PY' > work/collection/tls/runner.txt
+          import hashlib
+          import socket
+          import ssl
+          from pathlib import Path
+
+          paths = ssl.get_default_verify_paths()
+          print("OpenSSL:", ssl.OPENSSL_VERSION)
+          print("CA locations:", paths)
+          if paths.cafile:
+              print("CA file SHA-256:", hashlib.sha256(Path(paths.cafile).read_bytes()).hexdigest())
+          for host in ("www.kdata.or.kr", "kdata.or.kr"):
+              try:
+                  records = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+              except socket.gaierror as error:
+                  print(f"{host}: {error}")
+              else:
+                  print(f"{host}:", sorted({record[4][0] for record in records}))
+          PY
+          for host in www.kdata.or.kr kdata.or.kr; do
+            log="work/collection/tls/$host.txt"
+            timeout 15s openssl s_client -connect "$host:443" -servername "$host" \
+              -verify_hostname "$host" -verify_return_error -showcerts \
+              < /dev/null > "$log" 2>&1 || printf '\nOpenSSL exit status: %s\n' "$?" >> "$log"
+          done
 
       - name: Upload collection artifacts
-        if: (github.event_name == 'workflow_dispatch' || steps.cadence.outputs.due == 'true') && always()
+        if: ${{ !cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
         with:
-          name: kdata-public-evidence-${{ github.run_id }}
+          name: kdata-public-evidence-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: work/collection
           if-no-files-found: error
           retention-days: 90
+
+      - name: Report collection status
+        if: ${{ !cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure') }}
+        env:
+          COLLECT_OUTCOME: ${{ steps.collect.outcome }}
+          COLLECTION_STATUS: ${{ steps.snapshot.outputs.status }}
+          SUCCESS_COUNT: ${{ steps.snapshot.outputs.success_count }}
+          FAILURE_COUNT: ${{ steps.snapshot.outputs.failure_count }}
+        run: |
+          if [[ -z "$COLLECTION_STATUS" ]]; then
+            echo "Collection failed before it produced a public snapshot." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          printf 'K-DATA collection (%s): %s/%s succeeded, %s failed.\n' \
+            "$COLLECTION_STATUS" "$SUCCESS_COUNT" "$((SUCCESS_COUNT + FAILURE_COUNT))" \
+            "$FAILURE_COUNT" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$COLLECT_OUTCOME" == success && "$COLLECTION_STATUS" == success ]]
